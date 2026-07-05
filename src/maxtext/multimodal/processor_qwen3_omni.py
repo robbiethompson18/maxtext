@@ -227,6 +227,45 @@ def smart_resize(
   return h_bar, w_bar
 
 
+def scale_to_fit_video_grid(
+    height: int,
+    width: int,
+    max_grid_h: int | None,
+    max_grid_w: int | None,
+    patch_size: int,
+    merge_size: int,
+) -> tuple[int, int]:
+  """Rescales height and width proportionally if they exceed the maximum grid dimensions.
+
+  Args:
+    height: Image height in pixels.
+    width: Image width in pixels.
+    max_grid_h: Maximum allowed height in grid units (patches), or None.
+    max_grid_w: Maximum allowed width in grid units (patches), or None.
+    patch_size: ViT patch size in pixels.
+    merge_size: Spatial merge size in patches.
+
+  Returns:
+    Tuple of (scaled_height, scaled_width) in pixels, divisible by factor = patch_size * merge_size.
+  """
+  if max_grid_h is None and max_grid_w is None:
+    return height, width
+  if max_grid_h is None or max_grid_w is None:
+    raise ValueError("video_max_grid_h and video_max_grid_w must be set together or both None.")
+
+  factor = patch_size * merge_size
+  max_h_px = int(max_grid_h) * patch_size
+  max_w_px = int(max_grid_w) * patch_size
+
+  if height <= max_h_px and width <= max_w_px:
+    return height, width
+
+  scale = min(max_h_px / height, max_w_px / width)
+  scaled_h = max(factor, math.floor(height * scale / factor) * factor)
+  scaled_w = max(factor, math.floor(width * scale / factor) * factor)
+  return scaled_h, scaled_w
+
+
 def pre_process_qwen3_image(image: np.ndarray | list[np.ndarray], config, force_resize=None):
   """Performs a bi-linear resize (with anti-aliasing) and normalizes the image."""
   patch_size = config.patch_size_for_vit
@@ -468,6 +507,14 @@ def preprocess_video(video, config):
       min_pixels=VIDEO_MIN_PIXELS,
       max_pixels=max_pixels,
   )
+  resized_height_1, resized_width_1 = scale_to_fit_video_grid(
+      resized_height_1,
+      resized_width_1,
+      max_grid_h=getattr(config, "video_max_grid_h", None),
+      max_grid_w=getattr(config, "video_max_grid_w", None),
+      patch_size=patch_size,
+      merge_size=merge_size,
+  )
 
   # First resize - using PIL to match HuggingFace behavior
   resized_frames = []
@@ -488,6 +535,14 @@ def preprocess_video(video, config):
       factor=patch_size * merge_size,
       min_pixels=VIDEO_MIN_PIXELS,
       max_pixels=VIDEO_MAX_PIXELS,
+  )
+  resized_height_2, resized_width_2 = scale_to_fit_video_grid(
+      resized_height_2,
+      resized_width_2,
+      max_grid_h=getattr(config, "video_max_grid_h", None),
+      max_grid_w=getattr(config, "video_max_grid_w", None),
+      patch_size=patch_size,
+      merge_size=merge_size,
   )
 
   # Second resize - process each channel separately to preserve float values
@@ -780,7 +835,7 @@ def add_extra_tokens_for_qwen3_omni(tokens, config, processor_output):
         new_tokens.append(qwen_tokens.audio_pad)
         audio_data_idx += 1
 
-      new_tokens.append(qwen_tokens.audio_pad)
+      new_tokens.append(qwen_tokens.audio_end)
       new_tokens.append(qwen_tokens.vision_end)
 
       video_idx += 1
