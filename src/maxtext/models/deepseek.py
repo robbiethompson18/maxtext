@@ -41,6 +41,7 @@ from maxtext.models import deepseek_batchsplit
 from maxtext.models import deepseek_batchsplit_fp8
 from maxtext.utils import max_utils
 from maxtext.utils.sharding import create_sharding
+from maxtext.utils.sharding import logical_to_mesh_axes
 from maxtext.utils.sharding import maybe_shard_with_logical
 
 import transformers
@@ -446,10 +447,10 @@ class DeepSeekMoELayer(DeepSeekGenericLayer):
     if self.config.use_batch_split_schedule:
       # The older version of batch-split that fully uses qwix quantization.
       if self.config.use_qwix_quantization and not self.config.use_manual_quantization:
-        activation_pspec = jax.sharding.PartitionSpec(
-            ("data", "fsdp", "fsdp_transpose", "expert", "context"),
-            None,
-            None,
+        activation_pspec = logical_to_mesh_axes(
+            ("activation_batch", None, None),
+            self.mesh,
+            rules=self.config.logical_axis_rules,
         )
         inputs = jax.shard_map(
             functools.partial(
