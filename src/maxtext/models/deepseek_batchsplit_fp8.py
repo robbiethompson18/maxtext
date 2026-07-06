@@ -167,6 +167,41 @@ def merge(x, split_factor=2):
   return jnp.reshape(x, (-1,) + x.shape[2:])
 
 
+def _gather_fsdp_expert_stacked(x):
+  """Gather fsdp+expert shards in one collective, leaving mesh axes stacked.
+
+  The callers below locally transpose/reshape those stacked mesh axes to match
+  the equivalent pair of tiled all_gathers. Do not use tiled=True over
+  ("fsdp", "expert") here: the original sequence concatenates the two mesh
+  axes into different tensor dimensions.
+  """
+  fsdp_size = jax.lax.psum(1, axis_name="fsdp")
+  expert_size = jax.lax.psum(1, axis_name="expert")
+  stacked = jax.lax.all_gather(x, axis_name=("fsdp", "expert"), tiled=False, axis=0)
+  return stacked.reshape((fsdp_size, expert_size) + x.shape), fsdp_size, expert_size
+
+
+def _fused_gather_expert1_fsdp0(x):
+  stacked, fsdp_size, expert_size = _gather_fsdp_expert_stacked(x)
+  d0, d1, *tail = x.shape
+  stacked = stacked.transpose(0, 2, 1, 3, *range(4, stacked.ndim))
+  return stacked.reshape(fsdp_size * d0, expert_size * d1, *tail)
+
+
+def _fused_gather_expert0_fsdp2(x):
+  stacked, fsdp_size, expert_size = _gather_fsdp_expert_stacked(x)
+  d0, d1, d2 = x.shape
+  stacked = stacked.transpose(1, 2, 3, 0, 4)  # -> (expert_size, d0, d1, fsdp_size, d2)
+  return stacked.reshape(expert_size * d0, d1, fsdp_size * d2)
+
+
+def _fused_gather_expert0_fsdp1(x):
+  stacked, fsdp_size, expert_size = _gather_fsdp_expert_stacked(x)
+  d0, d1 = x.shape
+  stacked = stacked.transpose(1, 2, 0, 3)  # -> (expert_size, d0, fsdp_size, d1)
+  return stacked.reshape(expert_size * d0, fsdp_size * d1)
+
+
 def gather_weights(weights, mesh):
   """all-gathers FSDP sharded weights."""
 
@@ -180,26 +215,21 @@ def gather_weights(weights, mesh):
         (shared_wi_0, shared_wi_1, shared_wo),
     ) = weights
     # All-gather across FSDP axis. Expert axis is used for FSDP in attention.
-    wq_a = jax.lax.all_gather(wq_a, axis_name="expert", tiled=True, axis=1)
-    wq_a = jax.lax.all_gather(wq_a, axis_name="fsdp", tiled=True)
-    wq_b = jax.lax.all_gather(wq_b, axis_name="expert", tiled=True, axis=1)
-    wq_b = jax.lax.all_gather(wq_b, axis_name="fsdp", tiled=True)
-    wkv_a = jax.lax.all_gather(wkv_a, axis_name="expert", tiled=True, axis=1)
-    wkv_a = jax.lax.all_gather(wkv_a, axis_name="fsdp", tiled=True)
-    wkv_b = jax.lax.all_gather(wkv_b, axis_name="expert", tiled=True, axis=1)
-    wkv_b = jax.lax.all_gather(wkv_b, axis_name="fsdp", tiled=True)
-    out = jax.lax.all_gather(out, axis_name="expert", tiled=True)
-    out = jax.lax.all_gather(out, axis_name="fsdp", tiled=True, axis=2)
+    # Both axes are always active for these weights, so gather them in one
+    # fused collective rather than two sequential ones (see the
+    # _fused_gather_* docstrings).
+    wq_a = _fused_gather_expert1_fsdp0(wq_a)
+    wq_b = _fused_gather_expert1_fsdp0(wq_b)
+    wkv_a = _fused_gather_expert1_fsdp0(wkv_a)
+    wkv_b = _fused_gather_expert1_fsdp0(wkv_b)
+    out = _fused_gather_expert0_fsdp2(out)
     gate = jax.lax.all_gather(gate, axis_name="fsdp", tiled=True)
     routed_wi_0 = jax.lax.all_gather(routed_wi_0, axis_name="fsdp", tiled=True)
     routed_wi_1 = jax.lax.all_gather(routed_wi_1, axis_name="fsdp", tiled=True)
     routed_wo = jax.lax.all_gather(routed_wo, axis_name="fsdp", tiled=True)
-    shared_wi_0 = jax.lax.all_gather(shared_wi_0, axis_name="expert", tiled=True, axis=1)
-    shared_wi_0 = jax.lax.all_gather(shared_wi_0, axis_name="fsdp", tiled=True)
-    shared_wi_1 = jax.lax.all_gather(shared_wi_1, axis_name="expert", tiled=True, axis=1)
-    shared_wi_1 = jax.lax.all_gather(shared_wi_1, axis_name="fsdp", tiled=True)
-    shared_wo = jax.lax.all_gather(shared_wo, axis_name="expert", tiled=True)
-    shared_wo = jax.lax.all_gather(shared_wo, axis_name="fsdp", tiled=True, axis=1)
+    shared_wi_0 = _fused_gather_expert1_fsdp0(shared_wi_0)
+    shared_wi_1 = _fused_gather_expert1_fsdp0(shared_wi_1)
+    shared_wo = _fused_gather_expert0_fsdp1(shared_wo)
     return (
         (
             (pre_attn_norm, post_attn_norm),
