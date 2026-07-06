@@ -27,6 +27,7 @@ from maxtext.kernels import megablox, sort_activations
 from maxtext.layers import attention_op
 from maxtext.layers import moe as moe_lib
 from maxtext.layers import quantizations
+from maxtext.utils import sharding
 import qwix.pallas as qpl
 import tokamax
 
@@ -101,6 +102,10 @@ def _q_psum_scatter_bwd(
 
 
 quantized_psum_scatter.defvjp(_q_psum_scatter_fwd, _q_psum_scatter_bwd)
+
+
+def _activation_pspec(mesh, cfg):
+  return sharding.logical_to_mesh_axes(("activation_batch", None, None), mesh, rules=cfg.logical_axis_rules)
 
 
 def fetch_weights(params, dtype):
@@ -357,11 +362,7 @@ def scan_batch_split_layers(
   # axis as the scan dimension, so swap the axes.
   weights = jax.tree.map(lambda x: jnp.swapaxes(x, 0, cfg.param_scan_axis), weights)
 
-  activation_pspec = jax.sharding.PartitionSpec(
-      ("data", "fsdp", "fsdp_transpose", "expert", "context"),
-      None,
-      None,
-  )
+  activation_pspec = _activation_pspec(mesh, cfg)
   inputs = jax.shard_map(
       functools.partial(split, split_factor=cfg.batch_split_factor),
       mesh=mesh,
@@ -396,7 +397,7 @@ def batch_split_schedule(
     cfg,
 ):
   """Applies the DeepSeek MoE layer with batch-split schedule."""
-  xs = [with_data_parallel_constraint(x, mesh) for x in inputs]
+  xs = [with_data_parallel_constraint(x, mesh, cfg) for x in inputs]
   xs = jax.ad_checkpoint.checkpoint_name(xs, "decoder_layer_input")
 
   attn_op = attention_op.AttentionOp(
@@ -462,12 +463,8 @@ def staggered_call(fn, xs):
   return xs
 
 
-def with_data_parallel_constraint(x, mesh):
-  activation_pspec = jax.sharding.PartitionSpec(
-      ("data", "fsdp", "fsdp_transpose", "expert", "context"),
-      None,
-      None,
-  )
+def with_data_parallel_constraint(x, mesh, cfg):
+  activation_pspec = _activation_pspec(mesh, cfg)
   return jax.lax.with_sharding_constraint(x, jax.NamedSharding(mesh, activation_pspec))
 
 
@@ -483,7 +480,7 @@ def dot(x, y, quant=None, axes=1):
     dimension_numbers = ((x_contract, y_contract), ((), ()))
     # Instantiate and call qwix dot_general
     custom_dot = quant.dot_general_cls()()
-    return custom_dot(lhs=x, rhs=y, dimension_numbers=dimension_numbers)
+    return custom_dot.apply({}, lhs=x, rhs=y, dimension_numbers=dimension_numbers)
 
   # Unquantized
   return jnp.tensordot(x, y, axes=axes)
@@ -549,6 +546,7 @@ def mla_with_norms(
             quant=quant,
         ),
         mesh,
+        attn_op.config,
     )
     return out, rms_norm(
         out,
@@ -641,6 +639,7 @@ def mla(
       key,
       value,
       segment_ids,
+      positions,
       model_mode,
       cached_values=[None, None],
   )
@@ -878,6 +877,7 @@ def moe(
           quant=quant,
       ),
       mesh,
+      config,
   )
   return [x + y for x, y in zip(xs, ys)]
 
@@ -1050,7 +1050,7 @@ def compute(x, w0, w1, wo, group_sizes, weights, *, config, mesh):
     wi_gather_axes.extend(get_active_sharding_axes(w0_pspec[2], 2))
 
     wo_gather_axes.extend(get_active_sharding_axes(wo_pspec[0], 0))
-    wo_gather_axes.extend(get_active_sharding_axes(wo_pspec[1], 1))
+    wo_gather_axes.extend(get_active_sharding_axes(wo_pspec[2], 2))
   if config.merge_gating_gmm:
     w01 = jnp.concatenate([w0, w1], axis=-1)
     layer_w01 = gmm_fn(
@@ -1177,18 +1177,9 @@ def process_activations(
     quant,
 ):
   """Processes activations, which are fully sharded on the batch axis, with tensor/expert sharded weights."""
-  activation_pspec = jax.sharding.PartitionSpec(
-      ("data", "fsdp", "fsdp_transpose", "expert", "context"),
-      None,
-      None,
-  )
-  if config.use_qwix_quantization:
-    gating_pspec, linear_pspec = moe_lib.get_batchsplit_init_kernel_axes()
-    gating_pspec = nn.logical_to_mesh_axes(gating_pspec)
-    linear_pspec = nn.logical_to_mesh_axes(linear_pspec)
-  else:
-    gating_pspec = jax.sharding.PartitionSpec(None, None, expert_axis_name)
-    linear_pspec = jax.sharding.PartitionSpec(None, expert_axis_name, None)
+  activation_pspec = _activation_pspec(mesh, config)
+  gating_pspec = jax.sharding.PartitionSpec(None, None, expert_axis_name)
+  linear_pspec = jax.sharding.PartitionSpec(None, expert_axis_name, None)
   return jax.shard_map(
       functools.partial(
           route_compute_unroute,

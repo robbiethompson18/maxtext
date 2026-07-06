@@ -173,9 +173,58 @@ in_specs P(('data', 'fsdp', 'fsdp_transpose', 'expert', 'context'), None, None)
 does not match input P(('fsdp', 'expert'), None, None)
 ```
 
-The `deepseek3-671b-2dfsdp` config reaches further into the batchsplit FP8 path,
-but only after local probes fix unrelated stale call sites (`dot()` invoking an
-unbound Qwix Linen module, and `AttentionOp.__call__` now requiring
-`inputs_positions`). It then fails later in MoE/unroute shape handling. Treat
-those as surrounding path drift, not validation failures of the fused gather
-itself.
+The `deepseek3-671b-2dfsdp` config is the useful AOT probe for this PR path,
+because its attention weights are sharded over both `fsdp` and `expert` axes.
+The public `deepseek3-671b-batchsplit` config does not match the fixed
+`gather_weights()` attention specs: e.g. `q_lora_up_proj` is configured as
+unsharded, so `wq_a` arrives as `P("fsdp", None)` while `gather_weights()`
+expects `P("fsdp", "expert")`.
+
+Local AOT work on July 6, 2026 found and fixed several stale FP8 batchsplit
+issues before the fused gather path could be compiled:
+
+- Replace hardcoded activation specs with
+  `logical_to_mesh_axes(("activation_batch", None, None), ...)`, so configs
+  without `fsdp_transpose` no longer fail the input `shard_map` spec.
+- Call the Qwix Linen dot module via `.apply({})`.
+- Pass `inputs_positions` through the current `AttentionOp.__call__` signature.
+- Keep `process_activations()` routed MoE weight specs aligned with
+  `gather_weights()` output specs: `P(None, None, expert)` for routed `wi` and
+  `P(None, expert, None)` for routed `wo`.
+- Fix `wo_gather_axes` to read `wo_pspec[2]`, the output embedding dimension,
+  rather than `wo_pspec[1]`.
+
+With those fixes, this AOT command shape compiles successfully on a CPU host for
+`compile_topology=v5p-128`:
+
+```text
+model_name=deepseek3-671b-2dfsdp
+use_batch_split_schedule=true
+batch_split_factor=1
+use_qwix_quantization=true
+use_manual_quantization=false
+quantization=fp8_full
+base_num_decoder_layers=1
+first_num_dense_layers=0
+base_mlp_dim=2048
+ici_fsdp_parallelism=4
+ici_fsdp_transpose_parallelism=4
+ici_expert_parallelism=4
+max_target_length=128
+wi_tile_*_batch_seq=128
+wo_tile_*_batch_seq=128
+wi/wo embed_dim and mlp_dim tiles=256
+```
+
+The default `*_batch_seq=512` tile setting still reaches compile but fails in
+Mosaic/Qwix with:
+
+```text
+infer-vector-layout: unsupported shape cast
+vector<1x512xbf16> -> vector<512x1xbf16>
+```
+
+That is consistent with upstream commentary: PR #4152 explicitly says Tokamax
+GMM smoke tests used smoke train instead of AOT because AOT was blocked by an
+internal bug, and PRs #3319/#3405/#3770 describe DeepSeek batchsplit Qwix as a
+workaround-heavy path after the switch to pure JAX.
